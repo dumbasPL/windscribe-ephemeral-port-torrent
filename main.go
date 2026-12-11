@@ -24,10 +24,7 @@ func main() {
 
 	provider := windscribe.New(cfg.WindscribeAuthHash)
 
-	clients, err := initTorrentClients(cfg)
-	if err != nil {
-		log.Fatal(err)
-	}
+	clients := initTorrentClients(cfg)
 
 	trigger := make(chan string, 1)
 	go func() {
@@ -55,44 +52,37 @@ func main() {
 }
 
 // initTorrentClients builds a client for every torrent application that has
-// credentials configured, failing if none do. Gluetun comes first so that a
-// VPN restart happens before the torrent clients are updated.
-func initTorrentClients(cfg *config.Config) ([]portforward.TorrentClient, error) {
+// credentials configured. Gluetun comes first so that a VPN restart happens
+// before the torrent clients are updated. Connections are established lazily so
+// an unreachable client does not prevent the others from being updated.
+func initTorrentClients(cfg *config.Config) []portforward.TorrentClient {
 	var clients []portforward.TorrentClient
 
 	if cfg.HasGluetun() {
-		c, err := gluetun.New(context.Background(), cfg.GluetunURL, cfg.GluetunAPIKey, cfg.GluetunRestart)
-		if err != nil {
-			return nil, err
-		}
-		clients = append(clients, c)
+		clients = append(clients, newLazyTorrentClient("gluetun", func() (portforward.TorrentClient, error) {
+			return gluetun.New(context.Background(), cfg.GluetunURL, cfg.GluetunAPIKey, cfg.GluetunRestart)
+		}))
 	}
 
 	if cfg.HasDeluge() {
-		c, err := deluge.New(context.Background(), cfg.DelugeURL, cfg.DelugePassword, cfg.DelugeHostID)
-		if err != nil {
-			return nil, err
-		}
-		clients = append(clients, c)
+		clients = append(clients, newLazyTorrentClient("deluge", func() (portforward.TorrentClient, error) {
+			return deluge.New(context.Background(), cfg.DelugeURL, cfg.DelugePassword, cfg.DelugeHostID)
+		}))
 	}
 
 	if cfg.HasQBittorrent() {
-		c, err := qbittorrent.New(context.Background(), cfg.QBittorrentURL, cfg.QBittorrentAPIKey)
-		if err != nil {
-			return nil, err
-		}
-		clients = append(clients, c)
+		clients = append(clients, newLazyTorrentClient("qbittorrent", func() (portforward.TorrentClient, error) {
+			return qbittorrent.New(context.Background(), cfg.QBittorrentURL, cfg.QBittorrentAPIKey)
+		}))
 	}
 
 	if cfg.HasTransmission() {
-		c, err := transmission.New(context.Background(), cfg.TransmissionURL, cfg.TransmissionUsername, cfg.TransmissionPassword)
-		if err != nil {
-			return nil, err
-		}
-		clients = append(clients, c)
+		clients = append(clients, newLazyTorrentClient("transmission", func() (portforward.TorrentClient, error) {
+			return transmission.New(context.Background(), cfg.TransmissionURL, cfg.TransmissionUsername, cfg.TransmissionPassword)
+		}))
 	}
 
-	return clients, nil
+	return clients
 }
 
 // run performs a single update pass and reports when the following run or
@@ -100,13 +90,22 @@ func initTorrentClients(cfg *config.Config) ([]portforward.TorrentClient, error)
 func run(cfg *config.Config, provider portforward.PortProvider, clients []portforward.TorrentClient, trigger string) (time.Time, time.Time) {
 	log.Printf("starting update, trigger type: %s", trigger)
 
-	var nextRun, nextWsRetry, nextRetry time.Time
+	var nextRun time.Time
+	var nextRetry time.Time
 	var portInfo *portforward.Port
+
+	// retryAt keeps the earliest retry so a slow-failing client does not delay
+	// retries for clients that already failed.
+	retryAt := func(at time.Time) {
+		if nextRetry.IsZero() || at.Before(nextRetry) {
+			nextRetry = at
+		}
+	}
 
 	port, err := provider.UpdatePort()
 	if err != nil {
 		log.Printf("Windscribe update failed: %v", err)
-		nextWsRetry = time.Now().Add(cfg.WindscribeRetryDelay)
+		retryAt(time.Now().Add(cfg.WindscribeRetryDelay))
 		if cached, e := provider.GetPort(); e == nil {
 			portInfo = cached
 		}
@@ -121,7 +120,7 @@ func run(cfg *config.Config, provider portforward.PortProvider, clients []portfo
 		currentPort, err := torrent.GetPort()
 		if err != nil {
 			log.Printf("%s update failed: %v", name, err)
-			nextRetry = time.Now().Add(cfg.TorrentRetryDelay)
+			retryAt(time.Now().Add(cfg.TorrentRetryDelay))
 			continue
 		}
 
@@ -138,25 +137,16 @@ func run(cfg *config.Config, provider portforward.PortProvider, clients []portfo
 		log.Printf("%s port (%d) does not match windscribe port (%d)", name, currentPort, portInfo.Port)
 		if err := torrent.SetPort(portInfo.Port); err != nil {
 			log.Printf("%s update failed: %v", name, err)
-			nextRetry = time.Now().Add(cfg.TorrentRetryDelay)
+			retryAt(time.Now().Add(cfg.TorrentRetryDelay))
 			continue
 		}
 
 		if currentPort, err = torrent.GetPort(); err != nil || currentPort != portInfo.Port {
 			log.Printf("Unable to set %s port! Current %s port: %d", name, name, currentPort)
-			nextRetry = time.Now().Add(cfg.TorrentRetryDelay)
+			retryAt(time.Now().Add(cfg.TorrentRetryDelay))
 			continue
 		}
 		log.Printf("%s port updated", name)
-	}
-
-	// pick whichever is shorter
-	if !nextWsRetry.IsZero() && !nextRun.IsZero() {
-		if nextWsRetry.Before(nextRun) {
-			nextRetry = nextWsRetry
-		}
-	} else if !nextWsRetry.IsZero() {
-		nextRetry = nextWsRetry
 	}
 
 	return nextRun, nextRetry

@@ -64,7 +64,7 @@ At least one torrent client or gluetun is required to be configured.
 | GLUETUN_RESTART | Restart the VPN connection (stop + start) through the gluetun Control server whenever the forwarded port changes | NO | false |
 | WINDSCRIBE_RETRY_DELAY | how long to wait (in milliseconds) before retrying after a windscribe error. | NO | 3600000 (1 hour) |
 | WINDSCRIBE_EXTRA_DELAY | how long to wait (in milliseconds) after the ephemeral port expires before trying to create a new one. | NO | 60000 (1 minute) |
-| TORRENT_RETRY_DELAY | how long to wait (in milliseconds) before retrying after a torrent client error | NO | 300000 (5 minutes) |
+| TORRENT_RETRY_DELAY | how long to wait (in milliseconds) before retrying after a torrent client error. Unreachable clients don't prevent the other clients from being updated. | NO | 300000 (5 minutes) |
 
 ## Running
 
