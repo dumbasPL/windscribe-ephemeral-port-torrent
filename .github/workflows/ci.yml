@@ -18,7 +18,7 @@ jobs:
         go-version: 'stable'
 
     - name: Build
-      run: go build -v main.go
+      run: go build -v ./...
 
     - name: Vet
-      run: go vet
+      run: go vet ./...
